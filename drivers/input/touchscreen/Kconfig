@@ -13,6 +13,8 @@ if INPUT_TOUCHSCREEN
 
 source "drivers/input/touchscreen/adaptive-ts/Kconfig"
 
+source "drivers/input/touchscreen/omnivision_tcm/Kconfig"
+
 config TOUCHSCREEN_PROPERTIES
 	def_tristate INPUT
 	depends on INPUT
