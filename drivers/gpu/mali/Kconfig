@@ -1,3 +1,0 @@
-menu "ARM GPU Configuration"
-source "drivers/gpu/mali/midgard/Kconfig"
-endmenu
