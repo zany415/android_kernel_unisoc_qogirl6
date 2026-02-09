@@ -1,0 +1,144 @@
+/* Started by Cursor ubuntu 20260209060144978 */
+Android 4GB 内存机型内核层面内存优化建议
+=====================================
+
+目标与约束
+----------
+- 目标：在 4GB 物理内存约束下，降低内核/驱动常驻占用，提升回收效率，减少
+  关键前台场景的卡顿和进程被杀。
+- 约束：Android 生态需要兼顾图形/媒体/相机等 DMA 大页需求；不能依赖大
+  量磁盘 Swap（UFS/EMMC 过度写入会影响寿命）。
+
+一、内核层面内存优化方案（优先级从高到低）
+---------------------------------------
+1) 体系化回收与压力感知
+   - 启用 PSI（/proc/pressure/memory）作为全局压力信号，
+     与 lmkd 或策略守护进程联动。
+   - 启用 MEMCG（cgroup memory）对前台/后台/缓存进程分组限制，
+     通过 memory.high/memory.max 做“渐进限流 + 兜底硬限制”。
+
+2) 压缩与交换（4GB 设备最有效）
+   - zram：内存内压缩交换，典型可提升 1.3~2.0 倍可用内存。
+   - zswap：在写入真实 Swap 前先压缩缓存，降低 I/O 与延迟。
+   - 合理设定 swappiness / min_free_kbytes / watermarks，
+     让回收更早、抖动更小。
+
+3) 回收效率与碎片控制
+   - 启用 COMPACTION 与 CMA，降低 DMA/图形连续内存失败率。
+   - 合理设置 THP（透明大页）策略；若设备易碎片化，可保守开启。
+
+4) 共享页合并（需评估 CPU 开销）
+   - KSM 合并相同页，适合多进程同构应用场景；
+     在低端 SOC 上需谨慎调低扫描频率。
+
+5) 关闭不必要的内核调试与冗余功能
+   - 关闭生产不需要的 DEBUG 选项、trace、冗余日志，
+     可减少常驻内存与 slab 开销。
+
+二、内核驱动程序内存占用优化（具体实现点）
+-----------------------------------------
+1) 减少静态常驻
+   - 避免静态大数组/缓存；改为按需分配（kmalloc/kvzalloc）。
+   - 对只在初始化使用的内存使用 __init / __initdata 标记。
+
+2) 控制 DMA/连续内存
+   - 大块 DMA 使用 CMA 预留并复用，避免常驻保留过多。
+   - 使用 scatter-gather / dma_map_sg 分散映射，减少连续内存需求。
+
+3) 共享与复用缓冲区
+   - 使用 DMA-BUF/ION 共享缓冲区，避免多驱动拷贝与冗余缓存。
+   - 多模块复用 slab cache，减少小对象碎片。
+
+4) 让内核能回收
+   - 对自定义缓存实现 shrinker（register_shrinker），
+     使回收器在压力下可释放。
+   - 避免 GFP_ATOMIC 大量分配，尽量使用 GFP_KERNEL 允许回收。
+
+5) 内存生命周期安全
+   - 使用 devm_* 资源管理，减少泄漏与 “忘记释放” 造成的常驻。
+   - 大缓冲及时 unmap/释放，避免 “长持锁 + 长保活”。
+
+三、交换与压缩技术要点（提升效率与性能）
+-------------------------------------
+1) zram（驱动：drivers/block/zram）
+   - 压缩算法：LZ4/LZO/ZSTD，优先 LZ4（低延迟）。
+   - 典型配置：zram 大小为物理内存的 0.5~1.0 倍，视 I/O 而定。
+   - 支持写回（CONFIG_ZRAM_WRITEBACK），可做“混合 Swap”。
+
+2) zswap（前端压缩缓存）
+   - 依赖 FRONTSWAP 与压缩池（ZBUD/Z3FOLD/ZSMALLOC）。
+   - 优点：减少 swap I/O；缺点：过大池会挤占匿名内存。
+   - 关键参数：zswap.max_pool_percent / zswap.compressor。
+
+3) Swap 设备与策略
+   - UFS/EMMC swapfile 可作为兜底；需控制写放大与寿命。
+   - /proc/sys/vm：swappiness、page-cluster、dirty_* 参数
+     影响回收/写回时机与抖动。
+
+四、本仓库已存在的开源功能（可直接启用验证）
+-----------------------------------------
+以下功能在当前内核树中可直接启用（已在 Kconfig 中存在）：
+
+1) zram（drivers/block/zram/Kconfig）
+   - CONFIG_ZRAM, CONFIG_ZSMALLOC, CONFIG_ZRAM_WRITEBACK
+   - 验证：/sys/block/zram0、/proc/swaps、zramctl
+
+2) zswap（mm/Kconfig）
+   - CONFIG_ZSWAP, CONFIG_FRONTSWAP, CONFIG_ZBUD 或 CONFIG_Z3FOLD
+   - 验证：/sys/module/zswap/parameters/*、/proc/meminfo
+
+3) KSM（mm/Kconfig）
+   - CONFIG_KSM
+   - 验证：/sys/kernel/mm/ksm/{run,pages_shared,full_scans}
+
+4) PSI（init/Kconfig）
+   - CONFIG_PSI
+   - 验证：/proc/pressure/memory
+
+5) MEMCG（init/Kconfig）
+   - CONFIG_MEMCG, CONFIG_MEMCG_SWAP
+   - 验证：/sys/fs/cgroup/memory.*
+
+6) CMA/COMPACTION/THP（mm/Kconfig）
+   - CONFIG_CMA, CONFIG_COMPACTION, CONFIG_TRANSPARENT_HUGEPAGE
+   - 验证：/sys/kernel/debug/cma/*、/proc/meminfo
+
+7) Android 低内存治理（drivers/staging/android/Kconfig）
+   - CONFIG_ANDROID_LOW_MEMORY_KILLER（内核低内存 killer）
+   - AOSP lmkd（用户态）建议配合 PSI 触发策略
+
+8) ASHMEM（drivers/staging/android/Kconfig）
+   - CONFIG_ASHMEM（可回收共享内存，适合低内存设备）
+
+五、建议的实际落地步骤（可直接复用）
+---------------------------------
+1) 选择组合
+   - zram + lmkd + PSI + MEMCG：最核心、收益最大、风险可控。
+   - 若 swapfile 可接受，再加 zswap 作为 I/O 降噪层。
+
+2) 配置启用
+   - defconfig 中打开上述 CONFIG_*；
+   - 设备启动脚本里设置：
+     - zram 大小、压缩算法、mkswap/swapon
+     - /proc/sys/vm/swappiness 等参数
+
+3) 运行时验证
+   - /proc/meminfo, /proc/pressure/memory, /proc/swaps
+   - /sys/kernel/mm/ksm/*, /sys/module/zswap/parameters/*
+   - LMKD 统计、低内存 kill 记录（若启用 SAMSUNG_LMKD_DEBUG）
+
+六、可选上游开源增强（若需要补丁引入）
+-----------------------------------
+- MGLRU（Multi-Gen LRU）：较新的回收算法，能提升 reclaim 精度。
+- DAMON：基于访问热度的回收策略和统计。
+说明：本内核树中未发现相关配置项，需从上游或 AOSP
+common 内核移植。
+
+风险与注意事项
+-------------
+- zram/zswap 过大可能挤占匿名内存并增加 CPU 压缩开销；
+  需要结合实际负载调参。
+- KSM 会产生扫描开销，低端核需谨慎。
+- swapfile 在低端存储上可能带来延迟抖动与写放大。
+
+/* Ended by Cursor ubuntu 20260209060144978 */
